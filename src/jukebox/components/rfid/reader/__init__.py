@@ -88,6 +88,11 @@ class CardRemovalTimerClass(threading.Thread):
                 has_timed_out = True
 
 
+# Card actions that start playback. A repeat swipe of the same card is ignored
+# while its content is still playing or paused (local patch: second swipe does nothing)
+PLAY_METHODS = {'play_card', 'play_folder', 'play_single', 'play_album'}
+
+
 class ReaderRunner(threading.Thread):
     def __init__(self, reader_cfg_key: str,
                  logger: logging.Logger = None):
@@ -130,6 +135,38 @@ class ReaderRunner(threading.Thread):
         self.topic = f"{plugs.loaded_as(__name__)}.card_id"
         # Ready to go
         self._cancel = threading.Event()
+        # Card id of the last card that started playback
+        self._last_play_card_id = None
+
+    def _is_repeat_play_swipe(self, card_id: str, card_action: dict) -> bool:
+        """True if the card started the content that is currently playing or paused"""
+        if card_id != self._last_play_card_id:
+            return False
+        if card_action.get('package') != 'player' or card_action.get('method') not in PLAY_METHODS:
+            return False
+        try:
+            status = plugs.call('player', 'ctrl', 'playerstatus') or {}
+        except Exception as e:
+            self._logger.warning(f"Could not get player status for repeat swipe check: {e}")
+            return False
+        if status.get('state') not in ('play', 'pause'):
+            return False
+        args = card_action.get('args') or []
+        if isinstance(args, str):
+            args = [args]
+        kwargs = card_action.get('kwargs') or {}
+        method = card_action['method']
+        if method == 'play_album':
+            album = kwargs.get('album', args[1] if len(args) > 1 else None)
+            return album is not None and status.get('album') == album
+        current_file = status.get('file') or ''
+        if method == 'play_single':
+            target = kwargs.get('song_url', args[0] if args else None)
+            return target is not None and current_file == target
+        target = kwargs.get('folder', args[0] if args else None)
+        if not target:
+            return False
+        return current_file.startswith(target.rstrip('/') + '/')
 
     def stop(self):
         self._cancel.set()
@@ -215,9 +252,16 @@ class ReaderRunner(threading.Thread):
                                 # dodgy cards database entry
                                 # TODO: This call happens from the reader thread, which is not necessarily what we want ...
                                 # TODO: Change to RPC call to transfer execution into main thread
-                                rfid_card_detect_callbacks.run_callbacks(card_id, RfidCardDetectState.isRegistered)
-                                plugs.call_ignore_errors(card_action['package'], card_action['plugin'], card_action['method'],
-                                                         args=card_action['args'], kwargs=card_action['kwargs'])
+                                if self._is_repeat_play_swipe(card_id, card_action):
+                                    self._logger.info(f"Repeat swipe of card '{card_id}' ignored: "
+                                                      "its content is still playing or paused")
+                                else:
+                                    rfid_card_detect_callbacks.run_callbacks(card_id, RfidCardDetectState.isRegistered)
+                                    plugs.call_ignore_errors(card_action['package'], card_action['plugin'],
+                                                             card_action['method'],
+                                                             args=card_action['args'], kwargs=card_action['kwargs'])
+                                    if card_action.get('package') == 'player' and card_action.get('method') in PLAY_METHODS:
+                                        self._last_play_card_id = card_id
 
                         else:
                             rfid_card_detect_callbacks.run_callbacks(card_id, RfidCardDetectState.isUnkown)
